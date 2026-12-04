@@ -12,6 +12,7 @@
     "test:betslip": "node --test src/lib/betslipEngine.test.js"
   },
   "dependencies": {
+    "@vercel/speed-insights": "^2.1.1",
     "framer-motion": "^12.40.0",
     "html2canvas": "^1.4.1",
     "lucide-react": "^1.21.0",
