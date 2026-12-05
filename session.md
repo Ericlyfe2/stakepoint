@@ -231,3 +231,26 @@ API on port 4000, web on 5173. Tests: `npm run test -w server`, `npm run test -w
 ### 2026-12-05: commit
 - Created branch `fix/settlement-and-cashout` from `main`. Committed the code changes, then this file in a separate commit so it can be dropped before any push.
 - Nothing pushed or deployed.
+
+### 2026-12-05: push
+- The repository is public, so the user chose to push only the code commit `d321207` to `origin/fix/settlement-and-cashout`. The `session.md` commit stays local; do not push it while the repository is public.
+- Nothing deployed, no pull request opened. This entry is not committed.
+
+### 2026-12-05: pull request
+- Opened https://github.com/Ericlyfe2/stakepoint/pull/22 (into `main`). At that time 2 checks had passed and 2 were pending, none failing. Not merged. `session.md` is not part of it.
+
+### 2026-12-05: merge
+- All 4 checks passed; merged pull request 22 into `main` with a merge commit at the user's request. `session.md` is not on GitHub. Deployment of the live site was not checked.
+- Auto-fix could not be turned on (blocked by the permission check).
+
+### 2026-12-05: postponed match could not be finished or paid
+- Report: fixture `adm-1796372835382-3eqe` was postponed by mistake, "finish" then errored, and its bets were not paid.
+- Causes found (reproduced in an isolated local data folder): the list's bulk "Set result" sent an action the server rejected ("Validation failed"); the fixture drawer hid "Record result & settle" for postponed matches; recording a result left the status at postponed; the Results page offered only "Settle" for postponed matches, which does nothing without a score (its queue also read the fixture lookup wrongly).
+- Fix: new `recordFinalResult` (saves the manual score and sets status finished) used by both result routes and the new bulk `set-result` action, which settles; drawer shows the result button until a score exists; bulk modal needs both scores; Results page queue is based on whether a score exists.
+- Added `server/test/postponedResult.test.js`. Server tests 484 passed, client tests 102 passed, build succeeded. Not checked in a browser.
+- Live site: not changed from here, no bets paid from here. Workaround that passes against the old server behaviour in the test: select the fixture in the list, Suspend, Mark upcoming, open it, Record result & settle.
+- Nothing committed, pushed or deployed.
+
+### 2026-12-05: commit (postponed fixture fix)
+- Code and test committed as `b8ad421` on `fix/settlement-and-cashout`; this file committed separately. Not pushed or deployed. The "nothing committed" line in the entry above is superseded.
+
