@@ -7,7 +7,6 @@ const SECTIONS = [
   { id: 'privacy', title: 'Privacy Policy' },
   { id: 'responsible-gaming', title: 'Responsible Gaming' },
   { id: 'self-exclusion', title: 'Self-Exclusion' },
-  { id: 'licence', title: 'Licence Information' },
 ];
 
 export default function InfoPage() {
@@ -53,8 +52,7 @@ export default function InfoPage() {
         <p style={pStyle}>
           By creating a BetXentra account and placing wagers you agree to the following terms.
           You must be 18 years or older and physically located in a jurisdiction where online
-          sports wagering is lawful. BetXentra operates under Ghana Gaming Commission licence
-          <strong> #XBGH-2026</strong>. Last updated <strong>20 May 2026</strong>.
+          sports wagering is lawful. Last updated <strong>20 May 2026</strong>.
         </p>
         <ul style={ulStyle}>
           <li>Only one account is permitted per individual. Accounts may be registered using either an email address or a mobile phone number — the identifier provided is the sole login credential.</li>
@@ -116,16 +114,6 @@ export default function InfoPage() {
         <p style={pStyle}>
           To self-exclude, sign in and email <a href="mailto:safe@betxentra.gh" style={linkStyle}>safe@betxentra.gh</a> from
           your registered address with the subject &ldquo;Self-exclusion&rdquo; and the duration you want.
-        </p>
-      </section>
-
-      <section id="licence" style={sectionStyle}>
-        <h2 style={h2Style}>Licence Information</h2>
-        <p style={pStyle}>
-          BetXentra is operated by BetXentra Gaming Limited and licensed by the Gaming Commission
-          of Ghana under reference <strong>#XBGH-2026</strong>. All wagering is governed
-          by Ghanaian law. Operator compliance reports are published quarterly and audited
-          by an independent third party.
         </p>
       </section>
     </main>

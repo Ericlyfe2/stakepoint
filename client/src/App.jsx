@@ -147,7 +147,6 @@ export default function App() {
                 <Route path="/terms"     element={<Navigate to="/info#terms" replace />} />
                 <Route path="/privacy"   element={<Navigate to="/info#privacy" replace />} />
                 <Route path="/responsible-gaming" element={<Navigate to="/info#responsible-gaming" replace />} />
-                <Route path="/licence"   element={<Navigate to="/info#licence" replace />} />
                 <Route path="/help"      element={<HelpPage />} />
                 <Route path="/contact"   element={<Navigate to="/help" replace />} />
                 <Route path="*"          element={<NotFoundPage />} />

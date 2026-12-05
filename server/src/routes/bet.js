@@ -22,6 +22,7 @@ import {
 import {
   adminLookupSelection, adminLookupFixture, buildPublicSnapshot,
 } from '../db/sportsAdmin.js';
+import { absoluteKickoff } from '../services/feedMatching.js';
 import { listActivePromotions, getPromotion } from '../db/promotions.js';
 import { oddsApiStatus } from '../services/oddsApi.js';
 import { createStore } from '../db/store.js';
@@ -34,7 +35,6 @@ import { pushTx } from './wallet.js';
 import { emitAdmin, emitToUser } from '../services/realtime.js';
 import { SYSTEM_TYPES, maxSystemReturn } from '../lib/systemBets.js';
 import * as cashOutEngine from '../services/cashOutEngine.js';
-import { LIVE_BETTING } from '../config/env.js';
 
 const MIN_STAKE = Number(process.env.MIN_STAKE) || 300; // GHS 300 min (configurable via env)
 
@@ -120,17 +120,11 @@ function listUserBets(userId) {
     .map(attachLiveState);
 }
 
-function computeCashoutEstimate(bet) {
-  if (bet.mode === 'system')
-    return Number((bet.stake * bet.totalOdds * 0.6).toFixed(2));
-  return Number((bet.stake * bet.totalOdds * (1 - LIVE_BETTING.houseMargin)).toFixed(2));
-}
-
 function attachCashoutOffer(bet) {
   if (bet.status !== 'open') return bet;
   if (bet.lastCashOutOffer?.amount != null) return bet;
-  const cashoutOffer = computeCashoutEstimate(bet);
-  return { ...bet, cashoutOffer };
+  const cashoutOffer = cashOutEngine.computeInitialOffer(bet); // null for system bets
+  return cashoutOffer > 0 ? { ...bet, cashoutOffer } : bet;
 }
 
 /**
@@ -228,20 +222,6 @@ const placeSchema = z.object({
 
 const jackpotEnterSchema = z.object({
   picks: z.record(z.string(), z.string()),
-});
-
-const cashoutSchema = z.object({
-  acceptedAmount: z.union([z.number(), z.string()])
-    .optional()
-    .transform((v) => v === undefined ? undefined : Number(v))
-    .refine((v) => v === undefined || (Number.isFinite(v) && v >= 0), 'invalid acceptedAmount'),
-  // Partial cash-out: a fraction in (0, 1) of the stake to cash out now.
-  // The remaining (1 - fraction) of the stake stays in play on a residual
-  // ticket. Omit or set to 1 for a full cash-out.
-  fraction: z.union([z.number(), z.string()])
-    .optional()
-    .transform((v) => v === undefined ? undefined : Number(v))
-    .refine((v) => v === undefined || (Number.isFinite(v) && v > 0 && v <= 1), 'fraction must be in (0, 1]'),
 });
 
 /* ------------ public meta ------------ */
@@ -456,6 +436,7 @@ router.post('/book',
         matchId: sel.matchId, market: sel.market, outcome: sel.outcome, odds: serverOdds,
         home: found.row.match.home, away: found.row.match.away,
         kickoff: found.row.match.kickoff, day: found.row.match.day,
+        kickoffAt: absoluteKickoff(found.row.match),
         league: found.row.league?.name,
         marketName: found.row.match.markets?.[sel.market]?.name || sel.market,
       });
@@ -563,6 +544,7 @@ router.post('/place',
         matchId: sel.matchId, market: sel.market, outcome: sel.outcome, odds: serverOdds,
         home: found.row.match.home, away: found.row.match.away,
         kickoff: found.row.match.kickoff, day: found.row.match.day,
+        kickoffAt: absoluteKickoff(found.row.match),
         league: found.row.league?.name,
         marketName: found.row.match.markets?.[sel.market]?.name || sel.market,
       });
@@ -712,119 +694,8 @@ router.get('/bets/:id', requireAuth, (req, res, next) => {
   res.json({ bet });
 });
 
-router.delete('/bets/:id',
-  requireAuth,
-  validate(cashoutSchema),
-  asyncHandler(async (req, res) => {
-    const bet = betsStore.get(req.params.id);
-    if (!bet || bet.userId !== req.user.id) throw notFound('Bet not found');
-    if (bet.status !== 'open') throw conflict('Bet is already settled and cannot be cashed out.', { code: 'ALREADY_SETTLED' });
-
-    let cashOut;
-    if (bet.mode === 'system') {
-      // System bets keep the legacy formula in v1. acceptedAmount ignored.
-      cashOut = Number((bet.stake * bet.totalOdds * 0.6).toFixed(2));
-    } else {
-      // 1) Engine's in-memory offer (fast, from live ticks).
-      // 2) Receipt's persisted offer (survives restart).
-      // 3) Static estimate matching what the client shows.
-      const last = cashOutEngine.getLastOffer(bet.id)
-        || (bet.lastCashOutOffer?.amount != null
-          ? { cashOut: bet.lastCashOutOffer.amount, ts: bet.lastCashOutOffer.ts }
-          : null);
-      if (last) {
-        if (last.cashOut === 0) {
-          throw conflict('This bet has busted — cash-out is no longer available. The natural settlement will run shortly.', { code: 'OFFER_ZERO' });
-        }
-        cashOut = last.cashOut;
-      } else {
-        // No live offer recorded yet (no tick has happened since /place).
-        // Fall back to a static estimate matching the value the client
-        // showed the user (stake × totalOdds × (1 - houseMargin)).
-        cashOut = Number((bet.stake * bet.totalOdds * (1 - LIVE_BETTING.houseMargin)).toFixed(2));
-      }
-      // Validate drift in both paths when client provided acceptedAmount.
-      if (req.body?.acceptedAmount !== undefined) {
-        const drift = cashOut > 0
-          ? Math.abs(req.body.acceptedAmount - cashOut) / cashOut
-          : Math.abs(req.body.acceptedAmount - cashOut);
-        if (drift > LIVE_BETTING.driftTolerance) {
-          throw conflict('Cash-out offer changed before you confirmed. Refresh and try again.', {
-            code: 'OFFER_STALE', currentOffer: cashOut,
-          });
-        }
-      }
-    }
-
-    // Partial cash-out: cash out only `fraction` of the stake; leave the rest
-    // running on a fresh residual ticket. System bets keep the v1 behaviour
-    // (full cash-out only) — partial only applies to single/multiple.
-    const rawFraction = req.body?.fraction;
-    const fraction = (bet.mode !== 'system' && rawFraction !== undefined && rawFraction > 0 && rawFraction < 1)
-      ? Number(rawFraction)
-      : 1;
-    const cashedPortion = Number((cashOut * fraction).toFixed(2));
-    const residualStake = Number((bet.stake * (1 - fraction)).toFixed(2));
-
-    if (fraction < 1 && residualStake < 1) {
-      // Avoid creating a ticket so small it can't be cashed out again.
-      throw conflict('Remaining stake would be too small. Cash out fully or pick a smaller fraction.', {
-        code: 'RESIDUAL_TOO_SMALL',
-      });
-    }
-
-    bet.status = 'cashed_out';
-    bet.cashOut = cashedPortion;
-    bet.cashOutFraction = fraction;
-    bet.cashOutAt = new Date().toISOString();
-    betsStore.set(bet.id, bet);
-    cashOutEngine.unregisterBet(bet.id);
-
-    let residual = null;
-    if (fraction < 1) {
-      // Create a residual ticket that carries the remaining stake at the
-      // original odds. Same legs, fresh id and booking code.
-      const newId = `bv-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      residual = {
-        ...bet,
-        id: newId,
-        bookingCode: await uniqueBookingCode(),
-        placedAt: new Date().toISOString(),
-        parentBetId: bet.id,
-        stake: residualStake,
-        potentialWin: Number((residualStake * bet.totalOdds * (1 + BONUS_RATE)).toFixed(2)),
-        status: 'open',
-        cashOut: undefined,
-        cashOutFraction: undefined,
-        cashOutAt: undefined,
-        lastCashOutOffer: null,
-        cashOutHistory: [],
-      };
-      bet.residualBetId = newId;
-      betsStore.set(bet.id, bet);
-      await pushBet(residual);
-      cashOutEngine.registerBet(residual);
-    }
-
-    const updated = await adjustBalance(req.user.id, cashedPortion);
-    pushTx(req.user.id, {
-      kind: fraction < 1 ? 'cash_out_partial' : 'cash_out',
-      amount: cashedPortion,
-      status: 'completed',
-      balanceAfter: updated.balance,
-      ref: bet.id,
-    });
-    logActivity(req.user.id, { kind: 'cash_out', betId: bet.id, cashOut: cashedPortion, fraction });
-
-    emitToUser(req.user.id, 'wallet:update', { balance: updated.balance, delta: cashedPortion, reason: 'cash_out', ref: bet.id });
-    emitAdmin('cashout:executed', { betId: bet.id, userId: req.user.id, cashOut: cashedPortion, fraction, ts: Date.now() });
-
-    res.json({
-      ok: true, bet, residual,
-      account: { ...updated, passwordHash: undefined, googleId: undefined, activity: undefined },
-    });
-  })
-);
+// Cash-out lives only in routes/cashout.js. A second DELETE /bets/:id route
+// used to pay out here with weaker checks; don't reintroduce one.
 
 /* ------------ casino, virtuals, jackpot, promos ------------ */
 

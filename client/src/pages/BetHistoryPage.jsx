@@ -921,6 +921,7 @@ export default function BetHistoryPage() {
     try {
       const res = await fetchCashoutOffer(b.id);
       if (res.locked) { toast('Cash-out is locked for this match by the admin.', 'warn'); return; }
+      if (!(res.offer > 0)) { toast('Cash-out is not available for this bet.', 'warn'); return; }
       // Only accept the server offer when it is plausible for a pending ticket
       // (never worth more than the stake); otherwise keep the fair-value offer.
       if (res.offer > 0 && res.offer <= Number(b.stake || 0) * 1.01) amount = res.offer;

@@ -11,8 +11,11 @@ import { emitToUser, emitAdmin } from '../services/realtime.js';
 import * as cashOutEngine from '../services/cashOutEngine.js';
 import { LIVE_BETTING, CASHOUT } from '../config/env.js';
 import { uniqueBookingCode, pushBet } from './bet.js';
-import { BONUS_RATE, getMatchById } from '../matchesData.js';
-import { adminLookupFixture } from '../db/sportsAdmin.js';
+import { BONUS_RATE, getMatchById, isKickoffPassed } from '../matchesData.js';
+import { adminLookupFixture, getResult } from '../db/sportsAdmin.js';
+import { legKickoffMs } from '../services/feedMatching.js';
+import { gradeBet, legWon } from '../services/settlement.js';
+import { log } from '../utils/logger.js';
 
 const router = Router();
 const betsStore = createStore('bets', {});
@@ -55,20 +58,37 @@ function getOddsLookup() {
   };
 }
 
+function hasLegStarted(leg, placedAt) {
+  if (getResult(leg.matchId)) return true;
+  const kickoff = legKickoffMs(leg, placedAt);
+  if (kickoff > 0 && kickoff <= Date.now()) return true;
+  const match = adminLookupFixture(leg.matchId)?.match;
+  return !!match && isKickoffPassed(match);
+}
+
+function hasLostLeg(bet) {
+  return (bet.legs || []).some((leg) => {
+    const r = getResult(leg.matchId);
+    return !!r && legWon(leg, r.scoreHome, r.scoreAway) === false;
+  });
+}
+
+/** The amount a bet can be cashed out for now: 0 or null means not at all. */
 function getCurrentOfferForBet(bet) {
-  if (bet.mode === 'system') {
-    return Number((bet.stake * bet.totalOdds * 0.6).toFixed(2));
-  }
+  // No fair price is calculated for system bets, so they can't be cashed out.
+  if (bet.mode === 'system') return null;
+  if (hasLostLeg(bet)) return 0;
 
   const last = cashOutEngine.getLastOffer(bet.id);
-  if (last) {
-    if (last.cashOut > 0) return last.cashOut;
-    return 0;
-  }
+  if (last) return last.cashOut > 0 ? last.cashOut : 0;
 
   if (bet.lastCashOutOffer?.amount != null && bet.lastCashOutOffer.amount > 0) {
     return bet.lastCashOutOffer.amount;
   }
+
+  // The opening offer returns most of the stake, so it's only valid while
+  // nothing has happened yet. After kickoff a live price is required.
+  if ((bet.legs || []).some((leg) => hasLegStarted(leg, bet.placedAt))) return 0;
 
   return cashOutEngine.computeInitialOffer(bet);
 }
@@ -114,6 +134,121 @@ async function validateAndComputeCashout(betId, userId, acceptedAmount, fraction
   return { bet, currentOffer, cashOutAmount, fractionVal, residualStake };
 }
 
+/**
+ * The single place a cash-out moves money, shared by the player's request and
+ * auto cash-out. The bet is claimed before the first await, so two callers can
+ * never both pay it.
+ */
+async function finalizeCashout({ betId, userId, cashOutAmount, fractionVal, residualStake, delayMs = 0, auto = false }) {
+  const open = betsStore.get(betId);
+  if (!open || open.status !== 'open') throw conflict('Bet is already settled.', { code: 'ALREADY_SETTLED' });
+
+  const bet = {
+    ...open,
+    status: 'cashed_out',
+    cashOut: cashOutAmount,
+    cashOutFraction: fractionVal,
+    cashOutAt: new Date().toISOString(),
+    cashOutDelayMs: delayMs,
+    ...(auto ? { cashOutAuto: true } : {}),
+  };
+  const claimed = betsStore.setCritical(bet.id, bet);
+  cashOutEngine.unregisterBet(bet.id);
+
+  let updated;
+  try {
+    await claimed;
+    updated = await adjustBalance(userId, cashOutAmount, { allowNegative: true, idempotencyKey: `cashout:${bet.id}` });
+  } catch (e) {
+    // Nothing was paid, so the bet goes back into play.
+    betsStore.set(open.id, open);
+    cashOutEngine.registerBet(open);
+    throw e;
+  }
+
+  let residual = null;
+  if (fractionVal < 1) {
+    cashOutEngine.incrementPartialCashoutCount(bet.id);
+
+    const newId = `bv-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    residual = {
+      ...bet,
+      id: newId,
+      bookingCode: await uniqueBookingCode(),
+      placedAt: new Date().toISOString(),
+      parentBetId: bet.id,
+      stake: residualStake,
+      potentialWin: Number((residualStake * bet.totalOdds * (1 + BONUS_RATE)).toFixed(2)),
+      status: 'open',
+      cashOut: undefined,
+      cashOutFraction: undefined,
+      cashOutAt: undefined,
+      autoCashoutTarget: undefined,
+      lastCashOutOffer: null,
+      cashOutHistory: [],
+    };
+    bet.residualBetId = newId;
+    betsStore.set(bet.id, bet);
+    await pushBet(residual);
+    cashOutEngine.registerBet(residual);
+  }
+
+  pushTx(userId, {
+    kind: fractionVal < 1 ? 'cash_out_partial' : 'cash_out',
+    amount: cashOutAmount,
+    status: 'completed',
+    balanceAfter: updated.balance,
+    ref: bet.id,
+  });
+  logActivity(userId, {
+    kind: 'cash_out',
+    betId: bet.id,
+    cashOut: cashOutAmount,
+    fraction: fractionVal,
+    delayMs,
+    auto,
+  });
+
+  emitToUser(userId, 'wallet:update', {
+    balance: updated.balance,
+    delta: cashOutAmount,
+    reason: 'cash_out',
+    ref: bet.id,
+  });
+  emitAdmin('cashout:executed', {
+    betId: bet.id,
+    userId,
+    cashOut: cashOutAmount,
+    fraction: fractionVal,
+    auto,
+    ts: Date.now(),
+  });
+
+  return { bet, residual, account: updated };
+}
+
+/** Pays a bet whose auto cash-out target the live offer has reached. */
+export async function executeAutoCashout({ betId, amount, target }) {
+  try {
+    const open = betsStore.get(betId);
+    if (!open || open.status !== 'open' || open.mode === 'system') return false;
+    // Locked matches and bets already waiting on settlement are left alone.
+    if (isCashoutLockedForBet(open) || gradeBet(open)) return false;
+
+    const cashOutAmount = Number(amount.toFixed(2));
+    const { bet } = await finalizeCashout({
+      betId, userId: open.userId, cashOutAmount, fractionVal: 1, residualStake: 0, auto: true,
+    });
+    emitToUser(open.userId, 'cashout:auto-triggered', { betId, amount: cashOutAmount, target, bet, ts: Date.now() });
+    return true;
+  } catch (e) {
+    log.error(`auto cash-out failed for bet ${betId}:`, e?.message || e);
+    return false;
+  }
+}
+
+cashOutEngine.onAutoCashout(executeAutoCashout);
+
 router.post('/offer/:betId',
   requireAuth,
   asyncHandler(async (req, res) => {
@@ -123,21 +258,7 @@ router.post('/offer/:betId',
 
     const locked = isCashoutLockedForBet(bet);
 
-    let offer;
-    if (locked) {
-      offer = 0;
-    } else if (bet.mode === 'system') {
-      offer = Number((bet.stake * bet.totalOdds * 0.6).toFixed(2));
-    } else {
-      const last = cashOutEngine.getLastOffer(bet.id);
-      if (last) {
-        offer = last.cashOut > 0 ? last.cashOut : 0;
-      } else if (bet.lastCashOutOffer?.amount != null && bet.lastCashOutOffer.amount > 0) {
-        offer = bet.lastCashOutOffer.amount;
-      } else {
-        offer = cashOutEngine.computeInitialOffer(bet);
-      }
-    }
+    const offer = locked ? 0 : getCurrentOfferForBet(bet);
 
     const partialCount = cashOutEngine.getPartialCashoutCount(bet.id);
     const autoTarget = cashOutEngine.getAutoCashoutTarget(bet.id);
@@ -188,73 +309,13 @@ router.post('/execute/:betId',
       });
     }
 
-    bet.status = 'cashed_out';
-    bet.cashOut = cashOutAmount;
-    bet.cashOutFraction = fractionVal;
-    bet.cashOutAt = new Date().toISOString();
-    bet.cashOutDelayMs = delayMs;
-    betsStore.set(bet.id, bet);
-    cashOutEngine.unregisterBet(bet.id);
-
-    let residual = null;
-    if (fractionVal < 1) {
-      cashOutEngine.incrementPartialCashoutCount(bet.id);
-
-      const newId = `bv-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      residual = {
-        ...bet,
-        id: newId,
-        bookingCode: await uniqueBookingCode(),
-        placedAt: new Date().toISOString(),
-        parentBetId: bet.id,
-        stake: residualStake,
-        potentialWin: Number((residualStake * bet.totalOdds * (1 + BONUS_RATE)).toFixed(2)),
-        status: 'open',
-        cashOut: undefined,
-        cashOutFraction: undefined,
-        cashOutAt: undefined,
-        lastCashOutOffer: null,
-        cashOutHistory: [],
-      };
-      bet.residualBetId = newId;
-      betsStore.set(bet.id, bet);
-      await pushBet(residual);
-      cashOutEngine.registerBet(residual);
-    }
-
-    const updated = await adjustBalance(req.user.id, cashOutAmount);
-    pushTx(req.user.id, {
-      kind: fractionVal < 1 ? 'cash_out_partial' : 'cash_out',
-      amount: cashOutAmount,
-      status: 'completed',
-      balanceAfter: updated.balance,
-      ref: bet.id,
-    });
-    logActivity(req.user.id, {
-      kind: 'cash_out',
-      betId: bet.id,
-      cashOut: cashOutAmount,
-      fraction: fractionVal,
-      delayMs,
-    });
-
-    emitToUser(req.user.id, 'wallet:update', {
-      balance: updated.balance,
-      delta: cashOutAmount,
-      reason: 'cash_out',
-      ref: bet.id,
-    });
-    emitAdmin('cashout:executed', {
-      betId: bet.id,
-      userId: req.user.id,
-      cashOut: cashOutAmount,
-      fraction: fractionVal,
-      ts: Date.now(),
+    const { bet: cashed, residual, account: updated } = await finalizeCashout({
+      betId: bet.id, userId: req.user.id, cashOutAmount, fractionVal, residualStake, delayMs,
     });
 
     res.json({
       ok: true,
-      bet,
+      bet: cashed,
       residual,
       account: { ...updated, passwordHash: undefined, googleId: undefined, activity: undefined },
       processingTimeMs: delayMs,
@@ -282,6 +343,8 @@ router.post('/auto/:betId',
       }
     }
 
+    // Saved on the bet so the rule survives a restart.
+    betsStore.set(bet.id, { ...bet, autoCashoutTarget: target || undefined });
     cashOutEngine.setAutoCashoutTarget(bet.id, target);
 
     res.json({

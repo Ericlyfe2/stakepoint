@@ -30,6 +30,7 @@ const cashoutLocks = new Map();
 const partialCashoutCounts = new Map();
 
 let _onOffer = null;
+let _onAutoCashout = null;
 let _options = {
   initialCashoutFactor: DEFAULT_INITIAL_CASHOUT_FACTOR,
   houseMargin: DEFAULT_HOUSE_MARGIN,
@@ -48,6 +49,7 @@ export function __resetForTests({ emitToUser } = {}) {
   autoCashoutTargets.clear();
   cashoutLocks.clear();
   partialCashoutCounts.clear();
+  _onAutoCashout = null;
 }
 
 export function registerBet(bet) {
@@ -63,6 +65,7 @@ export function registerBet(bet) {
     legs: (bet.legs || []).map((l) => ({ ...l })),
   };
   betsById.set(cloned.id, cloned);
+  if (bet.autoCashoutTarget > 0) autoCashoutTargets.set(cloned.id, bet.autoCashoutTarget);
   for (const leg of cloned.legs) {
     const set = openBetsByFixture.get(leg.matchId) || new Set();
     set.add(cloned.id);
@@ -150,6 +153,7 @@ export function computeOffer(bet, oddsLookup, houseMargin) {
   let probProduct = 1;
   let anySuspended = false;
   let anyUnavailable = false;
+  let unpricedProb = 1;
 
   for (const leg of bet.legs || []) {
     if (leg.finished && leg.won === false) return 0;
@@ -159,6 +163,8 @@ export function computeOffer(bet, oddsLookup, houseMargin) {
 
     if (current === null || current === undefined) {
       anyUnavailable = true;
+      // A pending leg with no live price is not a won leg: assume the price taken.
+      unpricedProb *= leg.odds > 1 ? 1 / leg.odds : 0;
       continue;
     }
     if (current === 0) {
@@ -172,6 +178,7 @@ export function computeOffer(bet, oddsLookup, houseMargin) {
 
   if (anySuspended) return 0;
   if (anyUnavailable && probProduct === 1) return 0;
+  probProduct *= unpricedProb;
 
   const fair = bet.stake * bet.totalOdds * probProduct;
   const offered = Math.max(0, fair * (1 - houseMargin));
@@ -274,14 +281,15 @@ function checkAutoCashout(bet, payload) {
   if (payload.cashOut < target) return;
   if (isCashoutLocked(bet.id)) return;
 
+  if (!_onAutoCashout) return;
   setCashoutLock(bet.id);
-  _emit(bet.userId, 'cashout:auto-triggered', {
-    betId: bet.id,
-    amount: payload.cashOut,
-    target,
-    ts: Date.now(),
-  });
+  // The handler pays the bet and only then tells the player. The engine never
+  // announces a cash-out itself, because it can't move money.
+  _onAutoCashout({ betId: bet.id, amount: payload.cashOut, target });
 }
+
+/** Registers the function that executes (and announces) an auto cash-out. */
+export function onAutoCashout(handler) { _onAutoCashout = handler; }
 
 export function sweep() {
   for (const [fixtureKey, set] of openBetsByFixture) {

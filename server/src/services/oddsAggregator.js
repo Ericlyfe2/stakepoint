@@ -17,7 +17,8 @@
 import { enabledProviders, providersHealth } from './providerRegistry.js';
 import { get as cacheGet, set as cacheSet } from './cache.js';
 import { emitOddsTick, emitOddsMovement, emitProviderHealth } from './realtime.js';
-import { setOddsOverride, setMatchStatus, setResult, patchOverride } from '../db/sportsAdmin.js';
+import { setOddsOverride, setMatchStatus, setResult, getResult, patchOverride } from '../db/sportsAdmin.js';
+import { localMatchIds } from './feedMatching.js';
 import { log } from '../utils/logger.js';
 import { recordOddsLag } from './metrics.js';
 
@@ -55,6 +56,11 @@ function settleAfterResult() {
 // ("Market closed") on every transient upstream hiccup.
 const VANISH_CONFIRM_POLLS = 3;
 
+// A vanished fixture is only treated as finished if it was last seen this late
+// in the match. Earlier than that, the last known score is a guess, and bets
+// must not be settled on a guess.
+const VANISH_MIN_MINUTE = 90;
+
 /**
  * Returns the set of event kinds that occurred between prev and next.
  * Empty array when nothing notable changed. Multiple deltas in one tick
@@ -74,6 +80,8 @@ function deriveEventKinds(prev, next) {
   const nextStatus = next?.status;
   if (!prev) {
     if (nextStatus === 'live') out.push('kick_off');
+    // e.g. the server restarted while the match was being played
+    if (nextStatus === 'finished') out.push('full_time');
     return out;
   }
   if ((next.scoreHome ?? 0) > (prev.scoreHome ?? 0)) out.push('goal_home');
@@ -270,6 +278,142 @@ function makeOddsLookup(rows) {
   return (fixtureKey, market, outcome) => idx.get(`${fixtureKey}::${market}::${outcome}`) ?? null;
 }
 
+/** Records a confirmed final score. Never overwrites an existing result. */
+function writeFeedResult(matchId, scoreHome, scoreAway) {
+  if (!Number.isInteger(scoreHome) || !Number.isInteger(scoreAway)) return false;
+  if (['manual', 'feed'].includes(getResult(matchId)?.source)) return false;
+  setMatchStatus(matchId, 'finished');
+  setResult(matchId, scoreHome, scoreAway, 'feed');
+  return true;
+}
+
+export function __resetLiveStateForTests() {
+  liveLastByKey.clear();
+  liveMissStreak.clear();
+}
+
+/** Applies one poll of live scores and odds. Exported for tests. */
+export async function applyLiveTick(scoreRows, oddsRows, { onResult = settleAfterResult } = {}) {
+  // 1) Score & match-event emits.
+  const { emitScoreUpdate, emitFixtureStatusChanged } = await import('./realtime.js');
+  const seenKeys = new Set();
+  const idsThisTick = new Map(); // feed key -> storefront match IDs
+  for (const fx of scoreRows) {
+    if (!fx?.key) continue;
+    seenKeys.add(fx.key);
+    const prev = liveLastByKey.get(fx.key);
+    const kinds = deriveEventKinds(prev, fx);
+    // Keep IDs seen on earlier polls: the odds snapshot can drop a fixture mid-match.
+    const ids = [...new Set([...(prev?.ids || []), ...localMatchIds(fx)])];
+    idsThisTick.set(fx.key, ids);
+    liveLastByKey.set(fx.key, {
+      scoreHome: fx.scoreHome, scoreAway: fx.scoreAway, minute: fx.minute,
+      redCardsHome: fx.redCardsHome, redCardsAway: fx.redCardsAway,
+      status: fx.status, sport: fx.sport, ids,
+    });
+    const scoreOrMinuteChanged = !prev
+      || prev.scoreHome !== fx.scoreHome
+      || prev.scoreAway !== fx.scoreAway
+      || prev.minute    !== fx.minute;
+
+    for (const id of ids.length ? ids : [fx.key]) {
+      const score = { fixtureId: id, sport: fx.sport, scoreHome: fx.scoreHome, scoreAway: fx.scoreAway, minute: fx.minute };
+      if (kinds.length > 0) {
+        for (const kind of kinds) emitScoreUpdate({ ...score, eventKind: kind, team: teamFromKind(kind) });
+      } else if (scoreOrMinuteChanged) {
+        emitScoreUpdate(score);
+      }
+    }
+
+    // Persist against the storefront IDs, which is what bets, settlement and
+    // the cash-out lock all read.
+    for (const id of ids) {
+      const announce = (status) => emitFixtureStatusChanged({ fixtureId: id, status, scoreHome: fx.scoreHome, scoreAway: fx.scoreAway, minute: fx.minute, sport: fx.sport });
+
+      // Persist the running score/minute so anything reading the fixture over
+      // HTTP (bet history, admin fixture list, a fresh page load) sees the
+      // real live score too. Skip once finished; the result below is the
+      // authoritative write at that point.
+      if (fx.status !== 'finished' && scoreOrMinuteChanged) {
+        patchOverride(id, {
+          scoreHome: fx.scoreHome, scoreAway: fx.scoreAway, minute: fx.minute,
+          isLive: fx.status === 'live',
+        });
+      }
+
+      // Only provider-confirmed transitions write a 'feed' result, and
+      // settlement.js never pays out without one (or a manual one).
+      if (kinds.includes('kick_off')) {
+        setMatchStatus(id, 'live');
+        // Cash-out locks automatically the instant a match kicks off; an
+        // admin unlocks it explicitly via PATCH { cashoutLocked: false }.
+        patchOverride(id, { cashoutLocked: true });
+        announce('live');
+      }
+      if (kinds.includes('half_time')) { setMatchStatus(id, 'ht'); announce('ht'); }
+      if (kinds.includes('second_half')) { setMatchStatus(id, '2h'); announce('2h'); }
+      if (kinds.includes('full_time') && writeFeedResult(id, fx.scoreHome, fx.scoreAway)) {
+        announce('finished');
+        onResult();
+      }
+    }
+  }
+
+  // 1b) Fixtures that were live last poll but vanished from this poll's
+  // scoreRows entirely — some providers (apiFootball's `live=all`) never
+  // report FINISHED, they just stop returning the fixture the instant it
+  // ends. Only after several consecutive misses, and only for a match last
+  // seen at full time, is it finished with the last known score.
+  // Skip the whole pass on a poll that returned nothing at all — that's
+  // almost certainly every provider failing together.
+  if (scoreRows.length > 0) {
+    for (const [key, last] of liveLastByKey) {
+      if (last.status !== 'live') { liveMissStreak.delete(key); continue; }
+      if (seenKeys.has(key)) { liveMissStreak.delete(key); continue; }
+      const misses = (liveMissStreak.get(key) || 0) + 1;
+      liveMissStreak.set(key, misses);
+      if (misses < VANISH_CONFIRM_POLLS) continue;
+      liveMissStreak.delete(key);
+      if (!(parseInt(last.minute, 10) >= VANISH_MIN_MINUTE)) {
+        if (!last.warned) log.warn(`Live fixture ${key} vanished at minute ${last.minute ?? 'unknown'} — not settling; record the result manually.`);
+        liveLastByKey.set(key, { ...last, warned: true });
+        continue;
+      }
+      for (const id of last.ids) {
+        if (!writeFeedResult(id, last.scoreHome, last.scoreAway)) continue;
+        emitScoreUpdate({ fixtureId: id, sport: last.sport, scoreHome: last.scoreHome, scoreAway: last.scoreAway, minute: last.minute, eventKind: 'full_time' });
+        emitFixtureStatusChanged({ fixtureId: id, status: 'finished', scoreHome: last.scoreHome, scoreAway: last.scoreAway, minute: last.minute, sport: last.sport });
+        onResult();
+      }
+      liveLastByKey.set(key, { ...last, status: 'finished' });
+    }
+  }
+
+  // 2) Odds emits via existing diffEmit machinery.
+  const grouped = new Map();
+  for (const row of oddsRows) {
+    if (!row?.key) continue;
+    const arr = grouped.get(row.key) || [];
+    arr.push(row);
+    grouped.set(row.key, arr);
+  }
+  const localOdds = [];
+  for (const [key, rows] of grouped) {
+    const merged = mergeRows(rows);
+    diffEmit(merged);
+    for (const id of idsThisTick.get(key) || []) localOdds.push({ ...merged, key: id });
+  }
+
+  // 3) Cash-out recompute for every fixture we just saw a tick on.
+  const engine = await import('./cashOutEngine.js');
+  const lookup = makeOddsLookup(localOdds);
+  const { LIVE_BETTING } = await import('../config/env.js');
+  for (const ids of idsThisTick.values()) {
+    for (const id of ids) engine.onLiveChange(id, lookup, LIVE_BETTING.houseMargin);
+  }
+  engine.sweep();
+}
+
 async function liveLoop() {
   if (liveRunning) return;
   liveRunning = true;
@@ -279,136 +423,7 @@ async function liveLoop() {
       fetchLiveOddsAll('football').catch(() => []),
       fetchLiveScoresAll('football').catch(() => []),
     ]);
-
-    // 1) Score & match-event emits.
-    const { emitScoreUpdate, emitFixtureStatusChanged } = await import('./realtime.js');
-    const seenKeys = new Set();
-    for (const fx of scoreRows) {
-      if (!fx?.key) continue;
-      seenKeys.add(fx.key);
-      const prev = liveLastByKey.get(fx.key);
-      const kinds = deriveEventKinds(prev, fx);
-      liveLastByKey.set(fx.key, {
-        scoreHome: fx.scoreHome, scoreAway: fx.scoreAway, minute: fx.minute,
-        redCardsHome: fx.redCardsHome, redCardsAway: fx.redCardsAway,
-        status: fx.status, sport: fx.sport,
-      });
-      const scoreOrMinuteChanged = !prev
-        || prev.scoreHome !== fx.scoreHome
-        || prev.scoreAway !== fx.scoreAway
-        || prev.minute    !== fx.minute;
-      if (kinds.length > 0) {
-        for (const kind of kinds) {
-          emitScoreUpdate({
-            fixtureId: fx.key,
-            sport: fx.sport,
-            scoreHome: fx.scoreHome,
-            scoreAway: fx.scoreAway,
-            minute: fx.minute,
-            eventKind: kind,
-            team: teamFromKind(kind),
-          });
-        }
-      } else if (scoreOrMinuteChanged) {
-        emitScoreUpdate({
-          fixtureId: fx.key,
-          sport: fx.sport,
-          scoreHome: fx.scoreHome,
-          scoreAway: fx.scoreAway,
-          minute: fx.minute,
-        });
-      }
-
-      // Persist the running score/minute so anything reading the fixture over
-      // HTTP (bet history, admin fixture list, a fresh page load) sees the
-      // real live score too — emitScoreUpdate above is socket-only and never
-      // reaches a server-rendered view. Skip once finished; setResult() below
-      // is the authoritative write at that point.
-      if (fx.status !== 'finished' && scoreOrMinuteChanged) {
-        patchOverride(fx.key, {
-          scoreHome: fx.scoreHome, scoreAway: fx.scoreAway, minute: fx.minute,
-          isLive: fx.status === 'live',
-        });
-      }
-
-      // Persist the fixture lifecycle for real, provider-confirmed transitions.
-      // This is the only path that writes a 'feed' result — settlement.js
-      // never settles on anything else, so a match only pays out once the
-      // official data source confirms full time.
-      if (kinds.includes('kick_off')) {
-        setMatchStatus(fx.key, 'live');
-        // Cash-out locks automatically the instant a match kicks off; an
-        // admin unlocks it explicitly via PATCH { cashoutLocked: false }.
-        patchOverride(fx.key, { cashoutLocked: true });
-        emitFixtureStatusChanged({ fixtureId: fx.key, status: 'live', scoreHome: fx.scoreHome, scoreAway: fx.scoreAway, minute: fx.minute, sport: fx.sport });
-      }
-      if (kinds.includes('half_time')) {
-        setMatchStatus(fx.key, 'ht');
-        emitFixtureStatusChanged({ fixtureId: fx.key, status: 'ht', scoreHome: fx.scoreHome, scoreAway: fx.scoreAway, minute: fx.minute, sport: fx.sport });
-      }
-      if (kinds.includes('second_half')) {
-        setMatchStatus(fx.key, '2h');
-        emitFixtureStatusChanged({ fixtureId: fx.key, status: '2h', scoreHome: fx.scoreHome, scoreAway: fx.scoreAway, minute: fx.minute, sport: fx.sport });
-      }
-      if (kinds.includes('full_time')) {
-        setMatchStatus(fx.key, 'finished');
-        setResult(fx.key, fx.scoreHome, fx.scoreAway, 'feed');
-        emitFixtureStatusChanged({ fixtureId: fx.key, status: 'finished', scoreHome: fx.scoreHome, scoreAway: fx.scoreAway, minute: fx.minute, sport: fx.sport });
-        settleAfterResult();
-      }
-    }
-
-    // 1b) Fixtures that were live last poll but vanished from this poll's
-    // scoreRows entirely — some providers (apiFootball's `live=all`) never
-    // report FINISHED, they just stop returning the fixture the instant it
-    // ends. Without this, the match stays "live" forever server-side and any
-    // open bet on it never settles. Best-effort: finish it with the last
-    // known score — but only once it's been absent for several consecutive
-    // polls in a row, so a single failed/rate-limited provider tick can't
-    // falsely close a match that's still being played.
-    // Skip the whole pass on a poll that returned nothing at all — that's
-    // almost certainly every provider failing together, not every live
-    // match ending in the same 6s window.
-    if (scoreRows.length > 0 || liveLastByKey.size === 0) {
-      for (const [key, last] of liveLastByKey) {
-        if (last.status !== 'live') { liveMissStreak.delete(key); continue; }
-        if (seenKeys.has(key)) { liveMissStreak.delete(key); continue; }
-        const misses = (liveMissStreak.get(key) || 0) + 1;
-        liveMissStreak.set(key, misses);
-        if (misses < VANISH_CONFIRM_POLLS) continue;
-        liveMissStreak.delete(key);
-        setMatchStatus(key, 'finished');
-        setResult(key, last.scoreHome ?? 0, last.scoreAway ?? 0, 'feed');
-        emitScoreUpdate({ fixtureId: key, sport: last.sport, scoreHome: last.scoreHome, scoreAway: last.scoreAway, minute: last.minute, eventKind: 'full_time' });
-        emitFixtureStatusChanged({ fixtureId: key, status: 'finished', scoreHome: last.scoreHome, scoreAway: last.scoreAway, minute: last.minute, sport: last.sport });
-        liveLastByKey.set(key, { ...last, status: 'finished' });
-        settleAfterResult();
-      }
-    }
-
-    // 2) Odds emits via existing diffEmit machinery.
-    const grouped = new Map();
-    for (const row of oddsRows) {
-      if (!row?.key) continue;
-      const arr = grouped.get(row.key) || [];
-      arr.push(row);
-      grouped.set(row.key, arr);
-    }
-    for (const [, rows] of grouped) {
-      const merged = mergeRows(rows);
-      diffEmit(merged);
-    }
-
-    // 3) Cash-out recompute for every fixture we just saw a tick on.
-    const engine = await import('./cashOutEngine.js');
-    const lookup = makeOddsLookup(oddsRows);
-    const { LIVE_BETTING } = await import('../config/env.js');
-    for (const fx of scoreRows) {
-      if (!fx?.key) continue;
-      engine.onLiveChange(fx.key, lookup, LIVE_BETTING.houseMargin);
-    }
-    engine.sweep();
-
+    await applyLiveTick(scoreRows, oddsRows);
     liveFailureStreak.clear();
   } catch (e) {
     const streak = (liveFailureStreak.get('live') || 0) + 1;
