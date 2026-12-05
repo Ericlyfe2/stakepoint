@@ -99,7 +99,7 @@ export default function AdminLogin() {
           </div>
         </div>
         <div style={{ fontSize: 12, color: 'rgba(255,255,255,.5)' }}>
-                  © {new Date().getFullYear()} BetXentra Gaming · Licensed by the Gaming Commission of Ghana
+                  © {new Date().getFullYear()} BetXentra Gaming
         </div>
       </aside>
 

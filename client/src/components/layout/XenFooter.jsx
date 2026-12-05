@@ -14,7 +14,7 @@ export default function XenFooter({ className = '' }) {
     <footer className={`sporty-footer${className ? ` ${className}` : ''}`}>
       <div className="sporty-footer-top">
         <span className="sporty-18">18+</span>
-        <span className="sporty-copy">© {new Date().getFullYear()} BetXentra GH · Licensed by the Gaming Commission of Ghana</span>
+        <span className="sporty-copy">© {new Date().getFullYear()} BetXentra GH</span>
       </div>
 
       <div className="sporty-footer-brand">
@@ -50,7 +50,6 @@ export default function XenFooter({ className = '' }) {
 
       <p className="sporty-footer-legal">
         Age 18 and above to play. Please play responsibly. Betting is addictive and can be psychologically harmful.
-        BetXentra Ghana Limited is licensed by the Gaming Commission of Ghana under licence: GC/B01/2137.
       </p>
 
       <div className="sporty-footer-links">

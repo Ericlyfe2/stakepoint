@@ -177,6 +177,7 @@ function eventToMatch(ev, sport) {
     away: ev.away_team,
     kickoff,
     day,
+    kickoffAt: ev.commence_time,
     isLive: false,
     moreMarkets: Object.keys(markets).length,
     odds: sport === 'football'

@@ -10,7 +10,7 @@ import {
   getLastOffer,
   restoreLastOffer,
   getAutoCashoutTarget,
-  setAutoCashoutTarget,
+  onAutoCashout, setAutoCashoutTarget,
   getPartialCashoutCount,
   incrementPartialCashoutCount,
   isCashoutLocked,
@@ -445,27 +445,38 @@ describe('onLiveChange', () => {
     onOffer(null);
   });
 
-  test('auto-cashout triggers when offer meets target', { timeout: 5000 }, () => {
+  test('auto-cashout hands off to the executor and announces nothing itself', { timeout: 5000 }, () => {
     __resetForTests({ emitToUser: fakeEmit });
     emits.length = 0;
+    const calls = [];
+    onAutoCashout((c) => calls.push(c));
     configure({ houseMargin: 0 });
     registerBet(makeSingleBet({ stake: 100, totalOdds: 2 }));
     setAutoCashoutTarget('b1', 50);
     onLiveChange('f1', fakeOddsLookup({ 'f1:1X2:1': 1.05 }), 0);
-    const autoEvents = emits.filter(e => e.event === 'cashout:auto-triggered');
-    assert.ok(autoEvents.length >= 1, 'should emit cashout:auto-triggered');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].betId, 'b1');
+    assert.equal(emits.filter(e => e.event === 'cashout:auto-triggered').length, 0);
     configure({ houseMargin: 0.05 });
   });
 
   test('auto-cashout blocks duplicate triggers via lock', () => {
     __resetForTests({ emitToUser: fakeEmit });
-    emits.length = 0;
+    const calls = [];
+    onAutoCashout((c) => calls.push(c));
     registerBet(makeSingleBet({ id: 'b-lock' }));
     setAutoCashoutTarget('b-lock', 1);
     setCashoutLock('b-lock');
     onLiveChange('f1', fakeOddsLookup({ 'f1:1X2:1': 1.05 }), 0);
-    const autoEvents = emits.filter(e => e.event === 'cashout:auto-triggered');
-    assert.equal(autoEvents.length, 0);
+    assert.equal(calls.length, 0);
+  });
+
+  test('a pending leg with no live price is not counted as won', () => {
+    const bet = { id: 'b-acca', mode: 'multiple', stake: 100, totalOdds: 10, legs: [
+      { matchId: 'f1', market: '1X2', outcome: '1', odds: 2 },
+      { matchId: 'f9', market: '1X2', outcome: '1', odds: 5 },
+    ] };
+    assert.equal(computeOffer(bet, fakeOddsLookup({ 'f1:1X2:1': 2 }), 0), 100);
   });
 });
 

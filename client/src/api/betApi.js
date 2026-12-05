@@ -115,7 +115,6 @@ async function jsonOrThrow(res) {
 
 const get  = (p)        => rawFetch(p).then(jsonOrThrow);
 const post = (p, body)  => rawFetch(p, { method: 'POST',   body: JSON.stringify(body || {}) }).then(jsonOrThrow);
-const del  = (p, body) => rawFetch(p, { method: 'DELETE', body: body ? JSON.stringify(body) : undefined }).then(jsonOrThrow);
 const patch= (p, body)  => rawFetch(p, { method: 'PATCH',  body: JSON.stringify(body || {}) }).then(jsonOrThrow);
 
 /* meta */
@@ -140,16 +139,10 @@ export const bookBet        = (payload) => post('/bet/book', payload);
 export const fetchBetHistory= ()        => get('/bet/history');
 export const fetchBet       = (id)      => get(`/bet/bets/${encodeURIComponent(id)}`);
 export const fetchBetByCode = (code)    => get(`/bet/code/${encodeURIComponent(code)}`);
-export const cashOutBet     = (id, acceptedAmount, fraction) => {
-  const body = {};
-  if (acceptedAmount != null) body.acceptedAmount = acceptedAmount;
-  if (fraction != null && fraction > 0 && fraction < 1) body.fraction = fraction;
-  return del(`/bet/bets/${encodeURIComponent(id)}`, body);
-};
 export const fetchUnacknowledgedWins = () => get('/bet/bets/unacknowledged');
 export const acknowledgeBet = (id) => post(`/bet/bets/${encodeURIComponent(id)}/ack`);
 
-/* cashout API (new dedicated routes) */
+/* cashout */
 export const fetchCashoutOffer  = (betId)     => post(`/cashout/offer/${encodeURIComponent(betId)}`);
 export const executeCashout     = (betId, acceptedAmount, fraction) => {
   return post(`/cashout/execute/${encodeURIComponent(betId)}`, { acceptedAmount, fraction: fraction || 1 });

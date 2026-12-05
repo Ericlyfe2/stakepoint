@@ -64,11 +64,11 @@ export function computeMatchStatus(match) {
   return MATCH_STATUSES.SCHEDULED;
 }
 
-export function parseKickoffTime(match) {
+export function parseKickoffTime(match, referenceDate = new Date()) {
   if (!match.kickoff) return 0;
   // First try parsing day as ISO date (e.g. '2026-07-13')
   const dayStr = String(match.day || '').trim();
-  let baseDay = new Date();
+  let baseDay = new Date(referenceDate);
   baseDay.setHours(0, 0, 0, 0);
   if (/^\d{4}-\d{2}-\d{2}$/.test(dayStr)) {
     baseDay = new Date(dayStr + 'T00:00:00');
@@ -88,7 +88,7 @@ export function parseKickoffTime(match) {
       // clock ticked past that time of day — blocking real bets on real,
       // still-upcoming matches.
       const cleaned = dayStr.replace(/^[A-Za-z]{3,9}\s+/, '').trim();
-      const now = new Date();
+      const now = new Date(referenceDate);
       const parsed = new Date(`${cleaned} ${now.getFullYear()}`);
       if (!Number.isNaN(parsed.getTime())) {
         parsed.setHours(0, 0, 0, 0);
