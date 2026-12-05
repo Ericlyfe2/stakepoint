@@ -22,7 +22,7 @@ import { badRequest, notFound } from '../../utils/httpError.js';
 import {
   compiledLeagues, adminListFixtures, adminLookupFixture, readSportsAdmin,
   patchOverride, setOddsOverride, clearOddsOverride,
-  setSuspension, clearSuspension, setResult,
+  setSuspension, clearSuspension, setResult, recordFinalResult,
   addCustomFixture, deleteCustomFixture, addCustomLeague, updateCustomLeague, deleteCustomLeague, deleteCustomLeagueWithCascade,
   addMarketToFixture, removeMarketFromFixture,
   setMatchStatus, clearMatchStatus, getMatchStatusOverride,
@@ -421,7 +421,9 @@ router.post('/fixtures/:id/result',
   asyncHandler(async (req, res, next) => {
     const view = adminLookupFixture(req.params.id);
     if (!view) return next(notFound('Fixture not found'));
-    setResult(req.params.id, req.body.scoreHome, req.body.scoreAway, 'manual');
+    const { scoreHome, scoreAway } = req.body;
+    recordFinalResult(req.params.id, scoreHome, scoreAway);
+    emitFixtureStatusChanged({ fixtureId: req.params.id, status: 'finished', scoreHome, scoreAway, sport: view.sport?.id });
     let settled = null;
     if (req.body.autoSettle !== false) settled = await settleNow();
     audit(req, { action: 'sports.result', target: req.params.id, targetType: 'fixture', severity: 'warning', meta: { ...req.body, settled } });
@@ -625,7 +627,7 @@ router.post('/fixtures/:id/postpone',
 
 /* ─── Bulk fixture operations (refactored to use proper stores) ─── */
 const bulkFixtureSchema = z.object({
-  action: z.enum(['suspend', 'unsuspend', 'mark-live', 'mark-upcoming', 'set-status']),
+  action: z.enum(['suspend', 'unsuspend', 'mark-live', 'mark-upcoming', 'set-status', 'set-result']),
   fixtureIds: z.array(z.string()).min(1).max(100),
   payload: z.object({
     scoreHome: z.number().int().nonnegative().optional(),
@@ -657,6 +659,14 @@ router.post('/fixtures/bulk',
         } else if (action === 'mark-upcoming') {
           setMatchStatus(id, 'upcoming');
           results.push({ fixtureId: id, status: 'marked-upcoming' });
+        } else if (action === 'set-result') {
+          const { scoreHome, scoreAway } = payload || {};
+          if (!view) { results.push({ fixtureId: id, status: 'error', error: 'Fixture not found' }); continue; }
+          if (scoreHome == null || scoreAway == null) { results.push({ fixtureId: id, status: 'error', error: 'score required' }); continue; }
+          recordFinalResult(id, scoreHome, scoreAway);
+          results.push({ fixtureId: id, status: 'result-recorded' });
+          emitFixtureStatusChanged({ fixtureId: id, status: 'finished', scoreHome, scoreAway, sport: view.sport?.id });
+          continue;
         } else if (action === 'set-status') {
           if (!payload?.status) { results.push({ fixtureId: id, status: 'error', error: 'status required' }); continue; }
           setMatchStatus(id, payload.status);
@@ -671,8 +681,10 @@ router.post('/fixtures/bulk',
       }
     }
 
-    audit(req, { action: `sports.bulk.${action}`, target: `fixtures:${fixtureIds.length}`, targetType: 'fixture', severity: 'warning', meta: { count: fixtureIds.length } });
-    res.json({ ok: true, results });
+    const settled = results.some((r) => r.status === 'result-recorded') ? await settleNow() : null;
+
+    audit(req, { action: `sports.bulk.${action}`, target: `fixtures:${fixtureIds.length}`, targetType: 'fixture', severity: 'warning', meta: { count: fixtureIds.length, fixtureIds, payload, settled } });
+    res.json({ ok: true, results, settled });
   })
 );
 

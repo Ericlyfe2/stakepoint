@@ -49,6 +49,8 @@ export default function SportsAdmin() {
       showToast(`Bulk ${action}: ${res.results.filter((r) => r.status !== 'error').length} ok, ${res.results.filter((r) => r.status === 'error').length} failed.`);
       setSelectedFixtures(new Set());
       setBulkScoreOpen(false);
+      setBulkScoreHome('');
+      setBulkScoreAway('');
       load();
     } catch (e) { showToast(e.message, 'error'); }
   }
@@ -223,7 +225,7 @@ export default function SportsAdmin() {
         <Modal open title={`Set result for ${selectedFixtures.size} fixtures`} onClose={() => setBulkScoreOpen(false)} footer={
           <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
             <button className="adm-btn" onClick={() => setBulkScoreOpen(false)}>Cancel</button>
-            <button className="adm-btn primary" onClick={() => doBulkFixtures('set-result', { scoreHome: Number(bulkScoreHome) || 0, scoreAway: Number(bulkScoreAway) || 0 })}>Apply</button>
+            <button className="adm-btn primary" disabled={bulkScoreHome === '' || bulkScoreAway === ''} onClick={() => doBulkFixtures('set-result', { scoreHome: Number(bulkScoreHome), scoreAway: Number(bulkScoreAway) })}>Record & settle</button>
           </div>
         }>
           <div className="adm-field"><label>Home score</label><input className="adm-input" type="number" min="0" value={bulkScoreHome} onChange={(e) => setBulkScoreHome(e.target.value)} /></div>
@@ -388,7 +390,7 @@ function FixtureDrawer({ open, fixtureId, onClose, hasRole, showToast, onChange 
         <>
           {fx.adminCreated && <button className="adm-btn ghost" onClick={deleteFx}>Delete</button>}
           <button className="adm-btn warn" onClick={toggleSuspendAll}><IconBan size={14} /> {fx.suspended ? 'Unsuspend' : 'Suspend all'}</button>
-          {!isFinal && <button className="adm-btn primary" onClick={() => setResultModal(true)}><IconSettle size={14} /> Record result & settle</button>}
+          {!fx.finalSource && <button className="adm-btn primary" onClick={() => setResultModal(true)}><IconSettle size={14} /> Record result & settle</button>}
         </>
       ) : null}
     >
