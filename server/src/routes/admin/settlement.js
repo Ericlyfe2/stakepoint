@@ -3,7 +3,7 @@ import { requireAdmin, requireRole, audit } from '../../middleware/adminAuth.js'
 import { asyncHandler } from '../../utils/asyncHandler.js';
 import { notFound } from '../../utils/httpError.js';
 import { createStore } from '../../db/store.js';
-import { setResult, adminLookupFixture, compiledLeagues } from '../../db/sportsAdmin.js';
+import { recordFinalResult, getResult, adminLookupFixture, compiledLeagues } from '../../db/sportsAdmin.js';
 import { settleNow, auditSettledBets, applySettlement, findUnpaidPayouts, repayBet } from '../../services/settlement.js';
 
 const betStore = createStore('bets', {});
@@ -28,15 +28,18 @@ router.get('/queue', requireAdmin, (req, res) => {
 
   const queue = Object.values(byMatch).map((f) => {
     let fixture = null;
-    try { fixture = adminLookupFixture(f.matchId); } catch {}
-    const result = fixture?.finished ? { scoreHome: fixture.scoreHome, scoreAway: fixture.scoreAway, source: fixture.finalSource, finishedAt: fixture.finishedAt } : null;
+    try { fixture = adminLookupFixture(f.matchId)?.match; } catch {}
+    // Only a recorded score can settle anything. A postponed or cancelled
+    // fixture is flagged finished but still needs one.
+    const result = getResult(f.matchId);
     return {
       ...f,
       totalStake: round2(f.totalStake),
       fixture: fixture ? { home: fixture.home, away: fixture.away, kickoff: fixture.kickoff, day: fixture.day } : null,
       result,
       isLive: fixture?.isLive || false,
-      finished: fixture?.finished || false,
+      finished: !!result,
+      matchStatus: fixture?.matchStatus || null,
     };
   });
 
@@ -149,7 +152,7 @@ router.post('/fixtures/:id/result', requireAdmin, requireRole('odds_manager'), a
     return res.status(400).json({ error: 'scoreHome and scoreAway are required' });
   }
 
-  setResult(matchId, scoreHome, scoreAway, 'manual');
+  recordFinalResult(matchId, scoreHome, scoreAway);
   audit(req, { action: 'settlement.result', target: matchId, targetType: 'fixture', severity: 'info', meta: { scoreHome, scoreAway } });
 
   let settled = { settledWins: 0, settledLoss: 0, settledVoid: 0 };

@@ -88,6 +88,8 @@ export default function ResultsPage() {
                 <td>
                   {f.finished ? (
                     <Badge tone="success" dot>Finished</Badge>
+                  ) : ['postponed', 'cancelled', 'abandoned', 'void'].includes(f.matchStatus) ? (
+                    <Badge tone="warning" dot>{f.matchStatus}</Badge>
                   ) : f.isLive ? (
                     <Badge tone="danger" dot>Live</Badge>
                   ) : (
