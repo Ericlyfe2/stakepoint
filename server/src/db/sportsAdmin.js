@@ -187,6 +187,14 @@ export function setResult(matchId, scoreHome, scoreAway, source = 'manual') {
   const cur = store.get('results') || {};
   store.set('results', { ...cur, [matchId]: { scoreHome, scoreAway, source, finishedAt: new Date().toISOString() } });
 }
+/**
+ * An admin's final score. Also moves the lifecycle status to finished, so a
+ * fixture that was postponed, cancelled or left live doesn't stay that way.
+ */
+export function recordFinalResult(matchId, scoreHome, scoreAway) {
+  setResult(matchId, scoreHome, scoreAway, 'manual');
+  setMatchStatus(matchId, 'finished');
+}
 export function getResult(matchId) {
   return (store.get('results') || {})[matchId] || null;
 }
