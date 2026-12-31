@@ -63,7 +63,7 @@ test('walks a fresh account through every stage of the ladder', async () => {
 
     const res = await withdraw(user.token, 600);
     assert.equal(res.status, 403);
-    assert.equal(res.body.code, 'STAGE_GATE', 'Stage 0 is still gated behind the deposit-requirement popup');
+    assert.equal(res.body.code, 'STAGE_GATE', 'Stage 0 still needs an admin to verify the account');
   }
 
   // --- Adjacency: an admin cannot skip Stage 0 -> Stage 2 in one move ---
@@ -88,14 +88,14 @@ test('walks a fresh account through every stage of the ladder', async () => {
     assert.equal(res.body.stageMinWithdraw, 10000);
   }
 
-  // --- Stage 2: deposit-ratio gate (need >=10% of the withdrawal already deposited) ---
+  // --- Stage 2: only the balance limits the amount, never the deposit history ---
   {
-    const res = await withdraw(user.token, 20000); // needs 2000 deposited, only has 1200
+    const res = await withdraw(user.token, 20000); // balance is 1200
     assert.equal(res.status, 400);
-    assert.equal(res.body.code, 'DEPOSIT_GATE');
+    assert.match(res.body.message || res.body.error || '', /insufficient balance/i);
   }
 
-  // --- Stage 2: a withdrawal that satisfies both gates goes through as 'pending' ---
+  // --- Stage 2: a covered withdrawal goes through as 'pending' ---
   await approveDeposit(20000, user.token); // totalDeposited now 21200
   {
     const res = await withdraw(user.token, 10000);
@@ -129,8 +129,7 @@ test('walks a fresh account through every stage of the ladder', async () => {
   }
 
   // --- Global GHS 95,000 ceiling applies regardless of stage ---
-  // Two deposits (single-deposit cap is 100,000) for plenty of balance +
-  // deposit history for what follows.
+  // Two deposits (single-deposit cap is 100,000) for plenty of balance.
   await approveDeposit(90000, user.token);
   await approveDeposit(90000, user.token);
   {
