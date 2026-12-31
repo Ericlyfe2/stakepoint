@@ -24,7 +24,7 @@ const store = createStore('sports_admin', {
   customLeagues: {},
   matchStatuses: {},
   archived: [],
-});
+}, { patchRows: true });
 
 // Only these sources are authoritative results (see settlement.js — it never
 // pays out on anything else). Older builds persisted 'simulated' results;

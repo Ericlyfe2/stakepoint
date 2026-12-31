@@ -9,6 +9,7 @@ import { buildMarkets } from '../matchesData.js';
 const API_KEY  = process.env.ODDS_API_KEY || '';
 const BASE     = 'https://api.the-odds-api.com/v4';
 const TTL_MS   = 4 * 60 * 60 * 1000;   // 4 hours
+const RETRY_MS = 15 * 60 * 1000;       // wait after a failure (dead key, spent quota)
 const REQ_TIMEOUT_MS = 8000;
 
 const cache = new Map();
@@ -47,7 +48,10 @@ async function timedFetch(url) {
 
 async function cachedFetch(url) {
   const hit = cache.get(url);
-  if (hit && Date.now() - hit.at < TTL_MS) return hit.data;
+  if (hit && Date.now() < hit.nextFetchAt) {
+    if (hit.data) return hit.data;
+    throw hit.error;
+  }
   try {
     const res = await timedFetch(url);
     if (res.headers.get('x-requests-remaining')) {
@@ -55,16 +59,17 @@ async function cachedFetch(url) {
       lastRequestsUsed      = res.headers.get('x-requests-used');
     }
     if (!res.ok) {
-      if (hit) return hit.data; // serve stale on error
       const text = await res.text().catch(() => '');
       throw new Error(`Odds API ${res.status}: ${text.slice(0, 120)}`);
     }
     const data = await res.json();
-    cache.set(url, { at: Date.now(), data });
+    cache.set(url, { nextFetchAt: Date.now() + TTL_MS, data });
     return data;
-  } catch (err) {
-    if (hit) return hit.data;
-    throw err;
+  } catch (error) {
+    // Remember the failure too: otherwise every page load calls the dead API again.
+    cache.set(url, { nextFetchAt: Date.now() + RETRY_MS, data: hit?.data, error });
+    if (hit?.data) return hit.data; // serve stale on error
+    throw error;
   }
 }
 

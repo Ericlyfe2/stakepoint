@@ -34,7 +34,7 @@ export default function ProvidersPage() {
       setData(d); setLogs(l.logs || []);
     } catch (e) { showToast(e.message, 'error'); }
   }
-  useEffect(() => { load(); const i = setInterval(load, 15_000); return () => clearInterval(i); }, []);
+  useEffect(() => { load(); const i = setInterval(() => { if (!document.hidden) load(); }, 15_000); return () => clearInterval(i); }, []);
 
   useEffect(() => {
     const offHealth = onAdmin('provider:health', (snap) => {

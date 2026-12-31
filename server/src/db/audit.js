@@ -6,7 +6,7 @@
 import crypto from 'crypto';
 import { createStore } from './store.js';
 
-const auditStore = createStore('audit_logs', { entries: [] });
+const auditStore = createStore('audit_logs', { entries: [] }, { patchRows: true });
 
 const CAP = 5000;
 

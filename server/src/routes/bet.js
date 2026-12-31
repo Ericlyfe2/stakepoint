@@ -304,8 +304,9 @@ router.get('/matches', asyncHandler(async (req, res) => {
   const sport = String(req.query.sport || 'football').toLowerCase();
   if (!getSport(sport)) throw notFound(`Unknown sport "${sport}"`);
   await ensureFreshLeagues(sport);
+  // No timestamp here: the client polls this, and an unchanged body lets
+  // Express answer 304 instead of sending the whole fixture list again.
   res.json({
-    updatedAt: new Date().toISOString(),
     currency: CURRENCY,
     ...buildPublicSnapshot(sport, buildSeedSelections),
   });

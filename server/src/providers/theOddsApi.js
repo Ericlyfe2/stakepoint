@@ -4,9 +4,12 @@
  *
  * Activated automatically when ODDS_API_KEY is set in env (the existing
  * services/oddsApi.js continues to maintain fixtures; this adapter exists
- * to participate in the unified aggregator + monitoring surface).
+ * to participate in the unified aggregator + monitoring surface). Prices come
+ * from that service's 4-hour cache, so this adapter spends no extra credits or
+ * bandwidth.
  */
 import { Provider, fixtureKey } from './base.js';
+import { fetchOddsForSportKey } from '../services/oddsApi.js';
 
 const SPORT_KEY = {
   football:   'soccer_epl,soccer_uefa_champs_league,soccer_spain_la_liga',
@@ -25,14 +28,23 @@ export class TheOddsApiProvider extends Provider {
     this.apiKey = apiKey;
   }
 
-  async fetchOdds(sport = 'football') {
-    if (!this.enabled) return [];
+  async fetchOdds(sport = 'football', opts = {}) {
+    // Cached prices are too old to price a match in play.
+    if (!this.enabled || opts.live) return [];
     const sportKeys = (SPORT_KEY[sport] || '').split(',').filter(Boolean);
     const rows = [];
     for (const key of sportKeys) {
-      const url = `https://api.the-odds-api.com/v4/sports/${key}/odds?regions=eu&markets=h2h,totals,btts&oddsFormat=decimal&apiKey=${this.apiKey}`;
       let data = [];
-      try { data = await this.http(url, { timeoutMs: 8000 }); } catch { continue; }
+      this._calls++;
+      try {
+        data = await fetchOddsForSportKey(key);
+        this._lastSuccessAt = new Date().toISOString();
+      } catch (e) {
+        this._errors++;
+        this._lastErrorAt = new Date().toISOString();
+        this._lastError = e.message;
+        continue;
+      }
       if (!Array.isArray(data)) continue;
       for (const ev of data) {
         const kickoff = ev.commence_time;

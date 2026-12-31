@@ -32,6 +32,15 @@ export function legKickoffMs(leg, placedAt) {
   return parseKickoffTime(leg, new Date(placedAt || Date.now()));
 }
 
+/** True while an open bet has a match that should be in play by the clock. */
+export function openBetInPlay(now = Date.now()) {
+  return Object.values(betsStore.all() || {}).some((b) => b.status === 'open'
+    && (b.legs || []).some((leg) => {
+      const ms = legKickoffMs(leg, b.placedAt);
+      return ms > 0 && now >= ms - 2 * 60_000 && now <= ms + KICKOFF_TOLERANCE_MS;
+    }));
+}
+
 function fixtureKickoffMs(match) {
   return match.kickoffAt ? Date.parse(match.kickoffAt) : parseKickoffTime(match);
 }

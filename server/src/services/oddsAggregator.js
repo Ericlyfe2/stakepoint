@@ -4,7 +4,7 @@
  * Pulls normalised odds + fixtures from every enabled provider on a staggered
  * schedule, merges them into a canonical index by fixtureKey, picks freshest
  * odds per (fixture, market, selection), and:
- *   - persists into the cache (TTL ~60s)
+ *   - persists into the cache (TTL ~6 min)
  *   - applies any admin overrides on top
  *   - emits realtime odds:tick / odds:movement events when a price changes
  *
@@ -18,14 +18,15 @@ import { enabledProviders, providersHealth } from './providerRegistry.js';
 import { get as cacheGet, set as cacheSet } from './cache.js';
 import { emitOddsTick, emitOddsMovement, emitProviderHealth } from './realtime.js';
 import { setOddsOverride, setMatchStatus, setResult, getResult, patchOverride } from '../db/sportsAdmin.js';
-import { localMatchIds } from './feedMatching.js';
+import { localMatchIds, openBetInPlay } from './feedMatching.js';
 import { log } from '../utils/logger.js';
 import { recordOddsLag } from './metrics.js';
 
-const POLL_INTERVAL_MS = 60_000;     // base cadence
+const POLL_INTERVAL_MS = 5 * 60_000; // base cadence; every poll costs outbound bandwidth
+const IDLE_LIVE_POLL_MS = 60_000;    // live-track cadence while no open bet is in play
 const PROVIDER_STAGGER_MS = 4_000;   // stagger so we don't burst all providers
 const CACHE_KEY_AGG = 'odds:aggregate';
-const CACHE_TTL_S   = 90;
+const CACHE_TTL_S   = 360;           // must outlast POLL_INTERVAL_MS
 
 let timer = null;
 let running = false;
@@ -38,6 +39,7 @@ const liveMissStreak = new Map(); // fixtureKey -> consecutive polls absent from
 const liveFailureStreak = new Map(); // 'live' -> consecutive global live-loop failures
 let liveTimer = null;
 let liveRunning = false;
+let lastLivePollAt = 0;
 
 // A confirmed full-time result pays winners out right away instead of waiting
 // for the next periodic settle tick. Fire-and-forget: settleNow() serializes
@@ -416,6 +418,10 @@ export async function applyLiveTick(scoreRows, oddsRows, { onResult = settleAfte
 
 async function liveLoop() {
   if (liveRunning) return;
+  // The service is kept awake all day, so full-speed polling is reserved for
+  // when a payout or a cash-out price depends on it.
+  if (Date.now() - lastLivePollAt < IDLE_LIVE_POLL_MS && !openBetInPlay()) return;
+  lastLivePollAt = Date.now();
   liveRunning = true;
   try {
     const { fetchLiveOddsAll, fetchLiveScoresAll } = await import('./providerRegistry.js');

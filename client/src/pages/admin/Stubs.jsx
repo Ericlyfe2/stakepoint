@@ -97,7 +97,7 @@ export function LiveBettingPage() {
   useEffect(() => {
     let live = true;
     const tick = () => adminLiveBets().then((r) => { if (live) setBets(r.bets); }).catch(() => {});
-    tick(); const i = setInterval(tick, 8000); return () => { live = false; clearInterval(i); };
+    tick(); const i = setInterval(() => { if (!document.hidden) tick(); }, 8000); return () => { live = false; clearInterval(i); };
   }, []);
   return (
     <>
@@ -1795,7 +1795,7 @@ export function FinancePage() {
     let alive = true;
     const load = () => adminFinance().then((r) => { if (alive) setData(r); }).catch((e) => setErr(e.message));
     load();
-    const id = setInterval(load, 15_000);
+    const id = setInterval(() => { if (!document.hidden) load(); }, 15_000);
     return () => { alive = false; clearInterval(id); };
   }, []);
 
@@ -2110,7 +2110,7 @@ export function FraudPage() {
     let alive = true;
     const load = () => adminFraud().then((r) => { if (alive) setData(r); }).catch(() => {});
     load();
-    const id = setInterval(load, 30_000);
+    const id = setInterval(() => { if (!document.hidden) load(); }, 30_000);
     return () => { alive = false; clearInterval(id); };
   }, []);
 
