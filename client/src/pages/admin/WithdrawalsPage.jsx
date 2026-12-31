@@ -192,7 +192,8 @@ export default function WithdrawalsPage() {
     let first = true;
     const tick = () => load(first ? { seed: true } : {}).then(() => {
       first = false;
-      if (alive) setTimeout(tick, REFRESH_MS);
+      // The socket still announces new requests at once in a background tab.
+      if (alive) setTimeout(tick, document.hidden ? 60_000 : REFRESH_MS);
     });
     tick();
     return () => { alive = false; };

@@ -332,6 +332,7 @@ export default function Home({ initialChip }) {
     if (sportId !== 'football') return;
     const intervalMs = subTab === 'live' ? 10000 : 30000;
     const t = setInterval(() => {
+      if (document.hidden) return;
       fetchMatches(sportId).then((d) => setSnapshot(d)).catch(() => {});
     }, intervalMs);
     return () => clearInterval(t);

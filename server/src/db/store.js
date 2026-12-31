@@ -90,6 +90,51 @@ async function upsertPg(name, key, data) {
   );
 }
 
+/** Serialises a value entry by entry, so two versions can be compared cheaply. */
+function entriesOf(value) {
+  if (Array.isArray(value)) return value.map((v) => JSON.stringify(v) ?? 'null');
+  if (!value || typeof value !== 'object') return null;
+  const out = new Map();
+  for (const [k, v] of Object.entries(value)) {
+    const json = JSON.stringify(v);
+    if (json !== undefined) out.set(k, json);
+  }
+  return out;
+}
+
+/**
+ * Sends only the difference between two versions of a row. Handles the two
+ * shapes our big rows have: an id → entry map, and a newest-first list that is
+ * capped at the tail. Returns false when the row must be written whole.
+ */
+async function patchPg(name, key, prev, next) {
+  if (prev instanceof Map && next instanceof Map) {
+    const changed = [...next].filter(([k, json]) => prev.get(k) !== json);
+    const removed = [...prev.keys()].filter((k) => !next.has(k));
+    if (!changed.length && !removed.length) return true;
+    const { rowCount } = await getPool().query(
+      `UPDATE kv_store SET data = (data - $3::text[]) || $4::jsonb, updated_at = NOW()
+         WHERE store_name = $1 AND key = $2 AND jsonb_typeof(data) = 'object'`,
+      [name, key, removed, `{${changed.map(([k, json]) => `${JSON.stringify(k)}:${json}`).join(',')}}`]
+    );
+    return rowCount > 0;
+  }
+  if (Array.isArray(prev) && Array.isArray(next) && prev.length) {
+    const added = next.indexOf(prev[0]);
+    const kept = next.length - added;
+    if (added < 0 || kept > prev.length) return false;
+    for (let i = 0; i < kept; i++) if (next[added + i] !== prev[i]) return false;
+    if (!added && kept === prev.length) return true;
+    const { rowCount } = await getPool().query(
+      `UPDATE kv_store SET data = jsonb_path_query_array($3::jsonb || data, '$[0 to $last]', jsonb_build_object('last', $4::int)), updated_at = NOW()
+         WHERE store_name = $1 AND key = $2 AND jsonb_typeof(data) = 'array'`,
+      [name, key, `[${next.slice(0, added).join(',')}]`, next.length - 1]
+    );
+    return rowCount > 0;
+  }
+  return false;
+}
+
 async function deletePg(name, key) {
   await getPool().query('DELETE FROM kv_store WHERE store_name = $1 AND key = $2', [name, key]);
 }
@@ -142,7 +187,12 @@ function persistFile(file, data) {
 
 // ---- Public createStore() --------------------------------------------------
 
-export function createStore(name, fallback = {}) {
+/**
+ * `patchRows` is for stores that keep a large collection under a single key:
+ * Postgres is then sent only the entries that changed instead of the whole row
+ * (outbound traffic is billed). Such stores must be written through set().
+ */
+export function createStore(name, fallback = {}, { patchRows = false } = {}) {
   if (stores.has(name)) return stores.get(name);
 
   const file = useDb ? null : path.join(PATHS.data, `${name}.json`);
@@ -167,6 +217,19 @@ export function createStore(name, fallback = {}) {
 
   let flushInProgress = false;
 
+  // key → entriesOf() what Postgres is known to hold. No entry = unknown, write whole.
+  const persisted = useDb && patchRows ? new Map() : null;
+
+  const writeRow = async (k) => {
+    const value = state.data[k]; // read once: it can change while a write is in flight
+    if (!persisted) return upsertPg(name, k, value);
+    const next = entriesOf(value);
+    const prev = persisted.get(k);
+    persisted.delete(k); // unknown again until this write is confirmed
+    if (!prev || !next || !(await patchPg(name, k, prev, next))) await upsertPg(name, k, value);
+    if (next) persisted.set(k, next);
+  };
+
   const flushPg = async () => {
     if (!state.dirty || flushInProgress) return;
     flushInProgress = true;
@@ -175,8 +238,8 @@ export function createStore(name, fallback = {}) {
     const deletes = [...state.deletedKeys]; state.deletedKeys.clear();
     try {
       const ops = [];
-      for (const k of keys)    ops.push(upsertPg(name, k, state.data[k]));
-      for (const k of deletes) ops.push(deletePg(name, k));
+      for (const k of keys)    ops.push(writeRow(k));
+      for (const k of deletes) { persisted?.delete(k); ops.push(deletePg(name, k)); }
       await Promise.all(ops);
     } catch (e) {
       keys.forEach((k) => state.dirtyKeys.add(k));
@@ -277,6 +340,7 @@ export function createStore(name, fallback = {}) {
       if (!useDb) { state.loaded = true; return; }
       const fromPg = await loadFromPg(name);
       state.data = fromPg;
+      if (persisted) for (const [k, v] of Object.entries(fromPg)) persisted.set(k, entriesOf(v));
       state.loaded = true;
     },
   };

@@ -1,5 +1,6 @@
 import express from 'express';
 import cors from 'cors';
+import compression from 'compression';
 import helmet from 'helmet';
 import http from 'http';
 import fs from 'fs';
@@ -60,6 +61,7 @@ const app = express();
 
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
+app.use(compression());
 
 app.use(helmet({
   contentSecurityPolicy: false, // SPA + Vite dev needs inline; revisit when serving prod build with hashed assets

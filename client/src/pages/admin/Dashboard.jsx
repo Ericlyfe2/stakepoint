@@ -41,7 +41,7 @@ export default function Dashboard() {
 
   useEffect(() => {
     load();
-    const i = setInterval(() => load(true), 30_000);
+    const i = setInterval(() => { if (!document.hidden) load(true); }, 30_000);
     return () => clearInterval(i);
   }, []);
 

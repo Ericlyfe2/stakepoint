@@ -317,9 +317,9 @@ export default function AppProviders({ children }) {
       } catch { /* ignore */ }
     };
     tick();
-    // The socket pushes bet:won instantly; this poll is the safety net for a
-    // missed push, so keep it short enough that a win never sits unseen.
-    const id = setInterval(tick, 10_000);
+    // The socket pushes bet:won instantly; this poll is only the safety net for
+    // a missed push, and every open tab runs it, so it stays slow.
+    const id = setInterval(() => { if (!document.hidden) tick(); }, 30_000);
 
     // Live updates pushed by the server.
     const offWallet = onLive('wallet:update', ({ balance }) => {
